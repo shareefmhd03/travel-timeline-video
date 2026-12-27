@@ -1,0 +1,5 @@
+# Personal location data and output never belong in this repository
+*.json
+*.mp4
+*.jpg
+__pycache__/

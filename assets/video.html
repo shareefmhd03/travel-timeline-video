@@ -1,0 +1,142 @@
+<!doctype html><meta charset="utf-8"><title>Travel timeline</title>
+<style>body{margin:0;background:#111;color:#eee;font:15px Arial;display:flex;gap:16px}canvas{height:100vh}button{font-size:16px;padding:10px 16px}</style>
+<canvas id="c" width="1080" height="1920"></canvas>
+<div><p><button id="play">Play</button> <button id="make">Make MP4</button></p><p id="s">Loading map…</p></div>
+<script>
+const W = 1080, H = 1920, FPS = 30, MAXZ = 8;
+const COL = ['#2f86f6', '#ff9f2e', '#ff2f7d', '#1fc39a', '#8a4dff', '#9bd52b', '#ffd24a'];
+const ctx = c.getContext('2d'), say = t => s.textContent = t;
+const merc = (lat, lon) => ({ x: (lon + 180) / 360, y: .5 - Math.asinh(Math.tan(lat * Math.PI / 180)) / (2 * Math.PI) });
+const ease = t => t < .5 ? 4 * t ** 3 : 1 - (-2 * t + 2) ** 3 / 2, clamp = t => Math.max(0, Math.min(1, t));
+function km(a, b) { const r = Math.PI / 180, h = Math.sin((b.lat - a.lat) * r / 2) ** 2 + Math.cos(a.lat * r) * Math.cos(b.lat * r) * Math.sin((b.lon - a.lon) * r / 2) ** 2; return 12742 * Math.asin(Math.sqrt(h)); }
+
+let region, edge, D, legs, segs = [], total = 0;
+// Camera {x,y,w}: map point at screen (540,1040) and map width across the screen.
+function fit(pts) {
+  const xs = pts.map(p => p.x), ys = pts.map(p => p.y), a = Math.min(...xs), b = Math.max(...xs), e = Math.min(...ys), f = Math.max(...ys);
+  return { x: (a + b) / 2, y: (e + f) / 2, w: Math.max((b - a) * W / 540, (f - e) * W / 780, .0125) };
+}
+// When zooming, the centre moves in step with the width so places on screen don't swing off the edge.
+const mix = (a, b, t) => { const w = a.w * (b.w / a.w) ** t, k = Math.abs(b.w / a.w - 1) > .05 ? (w - a.w) / (b.w - a.w) : t; return { x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k, w }; };
+// Places within 500 km of each other (directly or in a chain) share one camera view.
+function groups(names) {
+  const out = [];
+  for (const n of names) { const hit = out.filter(g => g.some(m => km(D.places[m], D.places[n]) < 500)); const g = [n, ...hit.flat()]; hit.forEach(h => out.splice(out.indexOf(h), 1)); out.push(g); }
+  return out;
+}
+function build() {
+  for (const k in D.places) Object.assign(D.places[k], merc(D.places[k].lat, D.places[k].lon), { name: k });
+  const pl = D.places, used = [...new Set(D.trips.flatMap(r => [r.f, r.t]))], G = groups(used), of = n => G.findIndex(g => g.includes(n));
+  const view = g => { const f = fit(g.map(k => pl[k])); return { ...f, w: Math.max(f.w * .9, .0062) }; };
+  const V = G.map(view); V.wide = fit(used.map(k => pl[k])); V.wide.w = Math.max(V.wide.w, .01);
+  const busy = new Set(D.trips.filter(r => of(r.f) === of(r.t)).map(r => of(r.f)));
+  region = Math.max(...(busy.size ? [...busy].map(i => V[i].w) : [V.wide.w])); edge = G.length > 1 ? Math.sqrt(region * V.wide.w) : Infinity;
+  if (edge <= region) edge = Infinity;
+  legs = D.trips.map((r, i) => { const pts = [pl[r.f], ...r.pts.map(p => merc(...p)), pl[r.t]].map(p => ({ x: p.x, y: p.y })), cum = [0];
+    pts.slice(1).forEach((p, j) => cum.push(cum[j] + Math.hypot(p.x - pts[j].x, p.y - pts[j].y)));
+    // Repeated routes run side by side; there and back use the same direction so lanes stay apart.
+    const [a, b] = [r.f, r.t].sort().map(n => pl[n]), ang = Math.atan2(b.y - a.y, b.x - a.x) + Math.PI / 2, lane = ((i * 4) % 9 - 4) * 2.6;
+    return { ...r, pts, cum, ox: Math.cos(ang) * lane, oy: Math.sin(ang) * lane, view: of(r.f) === of(r.t) ? of(r.f) : 'wide' }; });
+  let v = legs[0].view, cam = V[v], t = 0;
+  const near = legs.filter(l => l.view !== 'wide').length, far = legs.length - near, dn = Math.max(.5, Math.min(1.6, 24 / near)), df = Math.max(1, Math.min(1.8, 14 / far));
+  const add = (d, to, leg) => { segs.push({ t0: t, d, from: cam, to, leg }); cam = to; t += d; };
+  add(1.2, cam);
+  legs.forEach((l, i) => { if (l.view !== v) { v = l.view; add(1.1, V[v]); } add(v === 'wide' ? df : i < 3 ? dn * 1.4 : dn, V[v], i); });
+  add(1.3, cam); if (G.length > 1 && v !== 'wide') add(1.5, V.wide); add(G.length > 1 ? 3 : 2.4, cam); total = t;
+  legs.forEach((l, i) => { const m = segs.find(z => z.leg === i); l.t0 = m.t0; l.d = m.d; });
+  // A town appears when the first route reaches it (or passes close by, for towns on the way).
+  for (const p of Object.values(pl)) { p.on = Infinity;
+    legs.forEach(l => { let h; if (l.f === p.name) h = l.t0; else if (l.t === p.name) h = l.t0 + l.d * .8;
+      else l.pts.forEach((q, j) => { if (h === undefined && Math.hypot(q.x - p.x, q.y - p.y) < .0004) h = l.t0 + l.d * .8 * l.cum[j] / l.cum.at(-1); });
+      if (h !== undefined) p.on = Math.min(p.on, h); }); }
+  pl[legs[0].f].on = 0;
+}
+function state(t) {
+  const g = segs.find(g => t < g.t0 + g.d) || segs.at(-1);
+  return { cam: mix(g.from, g.to, ease(clamp((t - g.t0) / g.d))), prog: legs.map(l => { const u = clamp((t - l.t0) / (l.d * .85)); return u * u * (3 - 2 * u); }) };
+}
+const tiles = new Map();
+function need(cam) {
+  const z = Math.max(1, Math.min(MAXZ, Math.ceil(Math.log2(W / 256 / cam.w)))), n = 2 ** z, sc = W / cam.w, L = cam.x - .5 * cam.w, T = cam.y - 1040 / sc, out = [];
+  for (let y = Math.max(0, Math.floor(T * n)); y <= Math.min(n - 1, Math.floor((T + H / sc) * n)); y++)
+    for (let x = Math.floor(L * n); x <= Math.floor((L + cam.w) * n); x++) out.push({ k: `${z}/${y}/${(x + n) % n}`, X: (x / n - L) * sc, Y: (y / n - T) * sc, s: sc / n });
+  return out;
+}
+async function load() {
+  const keys = new Set(); for (let f = 0; f < total * FPS; f += 2) need(state(f / FPS).cam).forEach(o => keys.add(o.k));
+  for (let f = 1; f < total * FPS; f += 2) need(state(f / FPS).cam).forEach(o => keys.add(o.k));
+  const list = [...keys]; let done = 0, bad = 0;
+  const one = async () => { while (list.length) { const k = list.pop();
+    for (let i = 0; i < 4; i++) try { const r = await fetch(`https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/BlueMarble_NextGeneration/default/GoogleMapsCompatible_Level8/${k}.jpeg`); if (!r.ok) throw 0; tiles.set(k, await createImageBitmap(await r.blob())); break; } catch { if (i == 3) bad++; }
+    say(`Map tiles ${++done}/${keys.size}`); } };
+  await Promise.all(Array.from({ length: 8 }, one)); return bad;
+}
+function text(str, x, y, font, align = 'center', lw = 9, fill = '#fff') {
+  ctx.font = font; ctx.textAlign = align; ctx.lineJoin = 'round'; ctx.lineWidth = lw; ctx.strokeStyle = 'rgba(0,0,0,.85)'; ctx.strokeText(str, x, y); ctx.fillStyle = fill; ctx.fillText(str, x, y);
+}
+function draw(t) {
+  const { cam, prog } = state(t), sc = W / cam.w, P = p => [540 + (p.x - cam.x) * sc, 1040 + (p.y - cam.y) * sc];
+  ctx.fillStyle = '#04070f'; ctx.fillRect(0, 0, W, H); ctx.imageSmoothingQuality = 'high'; ctx.filter = 'saturate(1.15) contrast(1.08) brightness(.88)';
+  for (const o of need(cam)) { const im = tiles.get(o.k); if (im) ctx.drawImage(im, o.X, o.Y, o.s + .7, o.s + .7); }
+  ctx.filter = 'none';
+  const g = ctx.createLinearGradient(0, 0, 0, 640); g.addColorStop(0, 'rgba(0,0,0,.78)'); g.addColorStop(.6, 'rgba(0,0,0,.45)'); g.addColorStop(1, 'rgba(0,0,0,0)'); ctx.fillStyle = g; ctx.fillRect(0, 0, W, 640);
+  const f = Math.max(.55, Math.min(1, (region / cam.w) ** .45)), wide = cam.w > edge, minor = edge === Infinity ? 1 : clamp(2 * Math.log(edge / cam.w) / Math.log(edge / region));
+  legs.forEach((l, i) => { if (!prog[i]) return;
+    const L = prog[i] * l.cum.at(-1); let j = 0; while (j < l.cum.length - 2 && l.cum[j + 1] < L) j++;
+    const u = clamp((L - l.cum[j]) / (l.cum[j + 1] - l.cum[j] || 1)), pts = [...l.pts.slice(0, j + 1), { x: l.pts[j].x + (l.pts[j + 1].x - l.pts[j].x) * u, y: l.pts[j].y + (l.pts[j + 1].y - l.pts[j].y) * u }];
+    const Q = pts.map(p => { const [x, y] = P(p); return [x + l.ox * f * f, y + l.oy * f * f]; }), col = COL[i % COL.length];
+    ctx.beginPath(); Q.forEach(p => ctx.lineTo(...p)); ctx.lineCap = ctx.lineJoin = 'round';
+    ctx.strokeStyle = 'rgba(0,0,0,.8)'; ctx.lineWidth = 10.5 * f; ctx.stroke(); ctx.strokeStyle = col; ctx.lineWidth = 6 * f; ctx.stroke();
+    if (prog[i] < 1) { const [x, y] = Q.at(-1); ctx.beginPath(); ctx.arc(x, y, 26, 0, 7); ctx.fillStyle = col + '88'; ctx.fill(); ctx.beginPath(); ctx.arc(x, y, 12, 0, 7); ctx.fillStyle = '#fff'; ctx.fill(); }
+  });
+  for (const p of Object.values(D.places)) { const a = clamp((t - p.on) / .25) * (p.minor ? minor : 1) * (p.wide_label && edge < Infinity ? clamp(Math.abs(Math.log(cam.w / edge)) / .2) : 1); if (!a) continue;
+    const [x, y] = P(p), [dx, dy, al] = { top: [0, -24, 'center'], bottom: [0, 48, 'center'], left: [-24, 12, 'right'], right: [24, 12, 'left'] }[(wide && p.wide_label) || p.label || 'top']; ctx.globalAlpha = a;
+    ctx.beginPath(); ctx.arc(x, y, 11, 0, 7); ctx.fillStyle = '#fff'; ctx.fill(); ctx.lineWidth = 4; ctx.strokeStyle = '#000'; ctx.stroke();
+    text(p.name, x + dx, y + dy, 'bold 34px Arial', al, 8); ctx.globalAlpha = 1; }
+  const d = Math.round(legs.reduce((s, l, i) => s + l.km * prog[i], 0)), n = prog.filter(v => v >= 1).length;
+  text(d.toLocaleString('en-US') + ' km', 540, 270, 'bold 96px Arial', 'center', 12);
+  text(`${n} ${n === 1 ? 'trip' : 'trips'} · ${D.period}`, 540, 335, '40px Arial'); text(D.title, 540, 410, 'bold 58px "Times New Roman"');
+  const now = legs.findLast(l => t >= l.t0); if (now && t < legs.at(-1).t0 + legs.at(-1).d + 1) text(`${now.date}  ·  ${now.f} → ${now.t}`, 540, 480, '36px Arial', 'center', 8, '#ffe28a');
+}
+// Minimal MP4 writer: one H.264 track, constant frame rate.
+function mp4(ch, desc) {
+  const cat = a => { const o = new Uint8Array(a.reduce((s, b) => s + b.length, 0)); let p = 0; for (const b of a) { o.set(b, p); p += b.length; } return o; };
+  const u32 = (...v) => { const o = new Uint8Array(v.length * 4), w = new DataView(o.buffer); v.forEach((n, i) => w.setUint32(i * 4, n)); return o; }, u16 = (...v) => new Uint8Array(v.flatMap(n => [n >> 8 & 255, n & 255])), str = x => new TextEncoder().encode(x);
+  const box = (n, ...b) => { const d = cat(b); return cat([u32(d.length + 8), str(n), d]); }, z = n => new Uint8Array(n);
+  const N = ch.length, ts = FPS * 1000, dur = N * 1000, mat = u32(65536, 0, 0, 0, 65536, 0, 0, 0, 1073741824);
+  const ftyp = box('ftyp', str('isom'), u32(512), str('isomiso2avc1mp41'));
+  const avc1 = box('avc1', z(6), u16(1), z(16), u16(W, H), u32(4718592, 4718592, 0), u16(1), z(32), u16(24, 65535), box('avcC', desc));
+  const stbl = box('stbl', box('stsd', u32(0, 1), avc1), box('stts', u32(0, 1, N, 1000)), box('stss', u32(0, ch.filter(o => o.key).length, ...ch.flatMap((o, i) => o.key ? [i + 1] : []))), box('stsc', u32(0, 1, 1, N, 1)), box('stsz', u32(0, 0, N, ...ch.map(o => o.data.length))), box('stco', u32(0, 1, ftyp.length + 8)));
+  const minf = box('minf', box('vmhd', u32(1, 0, 0)), box('dinf', box('dref', u32(0, 1), box('url ', u32(1)))), stbl);
+  const mdia = box('mdia', box('mdhd', u32(0, 0, 0, ts, dur), u16(0x55c4, 0)), box('hdlr', u32(0, 0), str('vide'), z(12), str('Video\0')), minf);
+  const trak = box('trak', box('tkhd', u32(3, 0, 0, 1, 0, dur), z(8), u16(0, 0, 0, 0), mat, u32(W * 65536, H * 65536)), mdia);
+  const moov = box('moov', box('mvhd', u32(0, 0, 0, ts, dur, 65536), u16(256, 0), z(8), mat, z(24), u32(2)), trak);
+  return new Blob([ftyp, box('mdat', ...ch.map(o => o.data)), moov], { type: 'video/mp4' });
+}
+async function render() {
+  const out = []; let desc, err;
+  const enc = new VideoEncoder({ error: e => err = e, output: (k, m) => { if (m?.decoderConfig?.description) desc ??= new Uint8Array(ArrayBuffer.isView(m.decoderConfig.description) ? m.decoderConfig.description.buffer.slice(m.decoderConfig.description.byteOffset, m.decoderConfig.description.byteOffset + m.decoderConfig.description.byteLength) : m.decoderConfig.description); const d = new Uint8Array(k.byteLength); k.copyTo(d); out.push({ data: d, key: k.type === 'key', ts: k.timestamp }); } });
+  enc.configure({ codec: 'avc1.640028', width: W, height: H, framerate: FPS, bitrate: 14e6, avc: { format: 'avc' } });
+  const N = Math.round(total * FPS);
+  for (let f = 0; f < N; f++) { if (err) throw err; draw(f / FPS); const v = new VideoFrame(c, { timestamp: Math.round(f * 1e6 / FPS), duration: Math.round(1e6 / FPS) }); enc.encode(v, { keyFrame: f % 30 === 0 }); v.close(); while (enc.encodeQueueSize > 6) await new Promise(r => setTimeout(r, 4)); if (f % 15 === 0) say(`Rendering ${f}/${N}`); }
+  await enc.flush(); if (err) throw err;
+  if (out.length !== N || out.some((o, i) => i && o.ts <= out[i - 1].ts)) throw Error('Unexpected frame order or count: ' + out.length);
+  const b = mp4(out, desc); await fetch('/save', { method: 'POST', body: b }); say(`Rendered, ${total.toFixed(1)} s, ${(b.size / 1e6).toFixed(1)} MB`); await preview(b); return s.textContent;
+}
+// Contact sheet taken from the finished file, not from the canvas, so it proves the MP4 plays.
+async function preview(b) {
+  const v = document.createElement('video'); v.muted = true; v.src = URL.createObjectURL(b);
+  await new Promise((r, j) => { v.onloadeddata = r; v.onerror = () => j(Error('the MP4 does not play: ' + v.error.message)); });
+  const ts = [], moves = segs.filter(g => g.leg === undefined || g.leg === null).map(g => g.t0 + g.d - .1), step = total / 7;
+  for (let i = 1; i < 7; i++) ts.push(i * step); ts.push(...moves, total - .1);
+  const pick = [...new Set(ts.sort((a, b) => a - b).map(t => +t.toFixed(1)))], keep = pick.filter((_, i) => pick.length <= 12 || i % Math.ceil(pick.length / 11) === 0 || i === pick.length - 1).slice(-12);
+  const o = document.createElement('canvas'), q = o.getContext('2d'); o.width = 4 * 410; o.height = Math.ceil(keep.length / 4) * 730; let i = 0;
+  for (const t of keep) { await new Promise(r => { v.onseeked = r; v.currentTime = t; }); await new Promise(r => setTimeout(r, 400)); q.drawImage(v, (i % 4) * 410, Math.floor(i / 4) * 730, 405, 720); i++; }
+  await fetch('/preview', { method: 'POST', body: await new Promise(r => o.toBlob(r, 'image/jpeg', .9)) });
+}
+play.onclick = () => { const t0 = performance.now(), f = () => { const t = (performance.now() - t0) / 1000; draw(Math.min(t, total - .01)); if (t < total) requestAnimationFrame(f); }; f(); };
+const run = () => render().catch(e => { say('Failed: ' + e.message); return s.textContent; });
+make.onclick = run;
+window.ready = (async () => { D = await (await fetch('trips.json')).json(); build(); const bad = await load(); draw(total - .01); say(bad ? `${bad} map tiles failed to load; reload the page` : 'Ready'); return { bad, total, tiles: tiles.size, km: legs.map(l => Math.round(l.km)) }; })();
+if (location.search.includes('auto')) ready.then(r => r.bad ? 'Failed: ' + s.textContent : run(), e => 'Failed: ' + e.message).then(m => fetch('/done', { method: 'POST', body: m }));
+</script>
