@@ -31,3 +31,7 @@ Never commit your Timeline file. `.gitignore` blocks JSON and video files.
 ## Credits
 
 Imagery: NASA Blue Marble, served by NASA's Global Imagery Browse Services (GIBS), part of NASA's Earth Observing System Data and Information System (EOSDIS).
+
+## Licence
+
+[MIT](LICENSE)
